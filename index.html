@@ -3004,6 +3004,20 @@ async function ensureKit(id){
   const k = kitCache[id] || await buildKit(id);
   kit = k; kitSet = id; return k;
 }
+/* bir davul vuruşunun temel perdesi (YIN benzeri): saldırıdan sonra sesin gövdesinden */
+function drumPitch(b){
+  if(!b) return null;
+  const sr = b.sampleRate, d = b.getChannelData(0);
+  let pk = 0, pv = 0; for(let i = 0; i < Math.min(d.length, sr * .1); i++){ const a = Math.abs(d[i]); if(a > pv){ pv = a; pk = i; } }
+  const st = pk + Math.round(sr * .025), W = Math.round(sr * .12), minL = Math.round(sr / 400), maxL = Math.round(sr / 40);
+  if(st + W + maxL >= d.length) return null;
+  const cm = new Float32Array(maxL + 1); let run = 0, best = -1;
+  for(let L = minL; L <= maxL; L++){ let s = 0; for(let i = 0; i < W; i += 2){ const x = d[st + i] - d[st + i + L]; s += x * x; } run += s; cm[L] = s * (L - minL + 1) / (run || 1); }
+  for(let L = minL + 1; L < maxL; L++) if(cm[L] < .25 && cm[L] < cm[L - 1] && cm[L] <= cm[L + 1]){ best = L; break; }
+  if(best < 0){ let m = 1e9; for(let L = minL; L <= maxL; L++) if(cm[L] < m){ m = cm[L]; best = L; } }
+  const midi = 69 + 12 * Math.log2(sr / best / 440);
+  return { pc: ((Math.round(midi) % 12) + 12) % 12, conf: 1 - cm[best] };
+}
 async function buildKit(id){
   const src = kitSrc(), pre = "set/" + id + "/", names = SHARED.concat(ROLES);
   // a set may bring its own cymbal / ride (kajon: tef and shaker)
@@ -3021,6 +3035,7 @@ async function buildKit(id){
   for(const [soft, main] of [["kick_soft","kick"],["snare_soft","snare"],["hat_soft","hat"]]){
     if(!k.v[soft] || (!k.cajon && k.v[soft][0].g > 6)){ k[soft] = k[main]; k.v[soft] = k.v[main]; }   // kajon kayıtları temiz: yumuşak katman hep kalır
   }
+  try{ const pp = drumPitch(k.kick || k.dum || k.tom_lo); k.pc = pp ? pp.pc : null; }catch(e){ k.pc = null; }
   kitCache[id] = k; return k;
 }
 function decodeKit(){ return ensureKit(setId); }
@@ -3245,14 +3260,14 @@ $("sortBtn").onclick = () => { sortMode = sortMode === "tempo" ? "az" : "tempo";
 $("rChime").addEventListener("change", savePrefs);
 
 
-let hatChoke = null;
+let hatChoke = null, tuneRate = 1;
 const SKIN = /^(kick|snare|tom|dum|tek|ka|def)/, SHAKE = /^hat/;
 function hit(name, t, vel){
   const vs = kit && kit.v[name]; if(!vs) return;
   const one = vs.length > 1 ? vs[(rr[name] = ((rr[name] || 0) + 1 + (Math.random() < .25 ? 1 : 0)) % vs.length)] : vs[0];
   const src = actx.createBufferSource(), g = actx.createGain(), H = humanAmt;
   // perde: her vuruşta çok küçük fark; sert vuruşta deri biraz gerilir, ses hafifçe tizleşir
-  src.buffer = one.b; src.playbackRate.value = (kit.rate[name] || 1) * (1 + (Math.random() - .5) * (0.012 + 0.014 * H)) * (1 + (vel - .7) * 0.008 * H);
+  src.buffer = one.b; src.playbackRate.value = (kit.rate[name] || 1) * tuneRate * (1 + (Math.random() - .5) * (0.012 + 0.014 * H)) * (1 + (vel - .7) * 0.008 * H);
   g.gain.value = one.g * vcurve(vel) * (0.94 + Math.random() * 0.08);
   let out = src;
   // ses rengi: hafif vuruş boğuk, sert vuruş parlak (gerçek derideki gibi)
@@ -4785,6 +4800,62 @@ function flashKey(i){ const r = document.querySelector('#keyHint .kh-row[data-k=
 function setHints(on){ hintsOn = !!on; LS.set("sp.hints", hintsOn); drawHint(); relayout(); savePrefs(); }
 $("khClose").onclick = () => setHints(false);
 $("rHints").onchange = () => setHints($("rHints").checked);
+
+/* ==== ritim akordu: ritim şarkının tonuna oturur ==== */
+(() => {
+  const NOTE = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"], NOTEm = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"];
+  const tonicCache = {};
+  // şarkının tonu, akorlarından: her ton için diyatonik uyum + ilk ve son akora ağırlık
+  function songTonic(song){
+    const key = song.id + "|" + (song.updatedAt || "") + "|" + (song.body || "").length;
+    if(tonicCache[key] !== undefined) return tonicCache[key];
+    const ch = [];
+    songChords(song.body || "").forEach(r => r.toks.forEach(t => { const i = chordInfo(t.c); if(i) ch.push({ pc: i.root, q: i.dim ? "d" : i.minor ? "m" : "M" }); }));
+    let best = null;
+    if(ch.length){
+      for(let T = 0; T < 12; T++) for(const minor of [false, true]){
+        const map = {}, add = (o, q) => { (map[(T + o) % 12] = map[(T + o) % 12] || []).push(q); };
+        if(!minor){ add(0, "M"); add(2, "m"); add(4, "m"); add(5, "M"); add(7, "M"); add(9, "m"); add(11, "d"); }
+        else { add(0, "m"); add(2, "d"); add(3, "M"); add(5, "m"); add(7, "m"); add(7, "M"); add(8, "M"); add(10, "M"); }
+        const tq = minor ? "m" : "M";
+        let sc = 0;
+        ch.forEach(c => { const m = map[c.pc]; sc += m ? (m.includes(c.q) ? (c.pc === T && c.q === tq ? 1.5 : 1) : .3) : -.6; });
+        const f = ch[0], l = ch[ch.length - 1];
+        if(f.pc === T && f.q === tq) sc += 2;
+        if(l.pc === T && l.q === tq) sc += 2;
+        if(!best || sc > best.sc) best = { sc, T, minor };
+      }
+    }
+    return (tonicCache[key] = best ? { T: best.T, minor: best.minor } : null);
+  }
+  let on = LS.get("sp.tune", true) !== false, last = "";
+  // seçenek: çekmecede "Tona akort"
+  const more = document.querySelector("#rhythm .rmore");
+  const lab = document.createElement("label"); lab.className = "tunelab"; lab.dataset.noi18n = "";
+  const cb = document.createElement("input"); cb.type = "checkbox"; cb.id = "rTune"; cb.checked = on;
+  const txt = document.createElement("span"); lab.append(cb, " ", txt);
+  if(more) more.insertBefore(lab, more.querySelector("#rHints") ? more.querySelector("#rHints").closest("label") : null);
+  cb.onchange = () => { on = cb.checked; LS.set("sp.tune", on); last = ""; upd(); };
+  function upd(){
+    let r = 1, info = "";
+    try{
+      if(on && current && kit && kit.pc != null){
+        const k = songTonic(current);
+        if(k){
+          const T = (k.T + shift() + (+current.capo || 0) + 120) % 12;
+          const d = t => (((t - kit.pc) % 12) + 18) % 12 - 6;
+          const a = d(T), b = d((T + 7) % 12), s = Math.abs(b) < Math.abs(a) ? b : a;
+          r = Math.pow(2, s / 12); info = (k.minor ? NOTEm[T] + "m" : NOTE[T]) + (s ? " · " + (s > 0 ? "+" : "−") + Math.abs(s) : "");
+        }
+      }
+    }catch(e){ r = 1; }
+    tuneRate = r;
+    const t = LL("Tona akort", "Tune to key") + (on && info ? " (" + info + ")" : "");
+    if(t !== last){ txt.textContent = t; last = t; lab.title = LL("Ritmin perdesi şarkının tonuna göre ayarlanır; transpoze ve kapo ile birlikte değişir.", "The rhythm's pitch follows the song's key; it changes with transpose and capo."); }
+  }
+  setInterval(upd, 400); setTimeout(upd, 0);
+})();
+
 
 /* düğmeleri basılı tutunca telefonun menüsü açılmasın (metin alanları hariç) */
 document.addEventListener("contextmenu", e => { const t = e.target; if(t && t.closest && t.closest("button, #rhythm, .tapbig") && !t.closest("input, textarea, select, [contenteditable]")) e.preventDefault(); }, true);
